@@ -4,21 +4,9 @@
 Reads MAKEFUN_INPUT_DIR/*.in (one JSON line: {"timestamps": [...], "values": [...]})
 and writes matching *.out files: {"label": ..., "onset_time": ...}.
 
-Method (log10 domain, robust throughout):
-  1. Floor readings (inactive periods log a low floor value) are removed with
-     threshold T = min(0.16, 0.40 * median(top half of values)).
-  2. Rules A/B: <15 active readings, or active span < 14 days -> insufficient_data.
-  3. Rolling-median smoothing (window 5) kills isolated glitches.
-  4. Spike first: a real smoothed peak (>=0.15 dex over the early baseline)
-     that returns toward the baseline, with an elevated run spanning >=2.5 days.
-  5. Rule C: a clear departure (>=0.15 dex) confined to the last 2-5 readings,
-     younger than 7 days -> insufficient_data.
-  6. Otherwise the change point maximising the mean difference of the smoothed
-     series locates the change; the post segment's shape decides sustained_rise
-     (keeps climbing) / step_stable (flat higher level) / no_change.
-  7. Onset: walk back from the change point to the start of the sustained run
-     above baseline + max(0.05 dex, 5% of the total shift); isolated single
-     dips are skipped.
+Pipeline (all work in the log10 domain, robust throughout):
+  parse -> drop_floor -> gate_rules_ab -> smooth -> baseline
+        -> spike test -> rule C test -> change-point scan -> shape + onset
 """
 import json
 import math
@@ -26,7 +14,7 @@ import os
 
 LABELS = ("sustained_rise", "step_stable", "spike_recovery", "no_change",
           "insufficient_data")
-CHANGES = ("sustained_rise", "step_stable", "spike_recovery")
+CHANGE_LABELS = ("sustained_rise", "step_stable", "spike_recovery")
 
 FLOOR_ABS = 0.16          # floor values in the dev pack are all < 0.16
 FLOOR_REL = 0.40          # ... and < 40% of the series' high-half median
@@ -34,20 +22,29 @@ STEP_MIN_DEX = 0.07       # ~17.5% level shift needed for a step
 RISE_MIN_DEX = 0.12       # post-segment climb needed for sustained_rise
 PEAK_MIN_DEX = 0.20       # peak elevation needed for a spike
 
+# Thresholds shared by the spike and rule-C tests.
+DEPARTURE_DEX = 0.15      # clear departure above the early baseline
+ONSET_FLOOR_DEX = 0.05    # onset walk-back level: baseline + max(0.05, 5% shift)
+
+
+# --------------------------------------------------------------------------
+# small numeric helpers
+# --------------------------------------------------------------------------
 
 def median(xs):
-    s = sorted(xs)
-    n = len(s)
+    ordered = sorted(xs)
+    n = len(ordered)
     if n == 0:
         return 0.0
-    m = n // 2
-    return s[m] if n % 2 else 0.5 * (s[m - 1] + s[m])
+    mid = n // 2
+    return ordered[mid] if n % 2 else 0.5 * (ordered[mid - 1] + ordered[mid])
 
 
 def rolling_median(xs, w=5):
     n = len(xs)
-    h = w // 2
-    return [median(xs[max(0, i - h):min(n, i + h + 1)]) for i in range(n)]
+    half = w // 2
+    return [median(xs[max(0, i - half):min(n, i + half + 1)])
+            for i in range(n)]
 
 
 def first_sustained(ys, level, start=0):
@@ -61,7 +58,7 @@ def first_sustained(ys, level, start=0):
     return -1
 
 
-def walkback_onset(ta, ys, k, level):
+def walkback_onset(times, ys, k, level):
     """Start of the sustained run above `level` ending at index k."""
     j = k
     skips = 0
@@ -75,106 +72,188 @@ def walkback_onset(ta, ys, k, level):
         else:
             break
     if j <= 0:
-        return ta[0]
-    return 0.5 * (ta[j - 1] + ta[j])
+        return times[0]
+    return 0.5 * (times[j - 1] + times[j])
 
 
-def classify(ts, vs):
+def onset_level(base, shift):
+    """Walk-back level: baseline plus the larger of 0.05 dex / 5% of shift."""
+    return base + max(ONSET_FLOOR_DEX, 0.05 * shift)
+
+
+# --------------------------------------------------------------------------
+# pipeline stage 1: floor removal + rules A/B
+# --------------------------------------------------------------------------
+
+def drop_floor_readings(ts, vs):
+    """Remove inactive-period floor readings; return (times, log-values).
+
+    Threshold T = min(0.16, 0.40 * median(top quartile of values)).
+    The top quartile (not the top half) sets the relative level, so the
+    threshold survives when active readings are a minority (rule B cases).
+    """
     n = len(ts)
-    if n < 4:
-        return "insufficient_data", None
-    # --- 1. floor removal -----------------------------------------------
-    # The top quartile (not the top half) sets the relative level, so the
-    # threshold survives when active readings are a minority (rule B cases).
     top = sorted(vs)[(3 * n) // 4:]
-    a_level = median(top)
-    thr = min(FLOOR_ABS, FLOOR_REL * a_level)
-    act = [(t, math.log10(v)) for t, v in zip(ts, vs) if v >= thr and v > 0]
-    if len(act) < 15:                       # rule A
-        return "insufficient_data", None
-    ta = [p[0] for p in act]
-    ya = [p[1] for p in act]
-    if ta[-1] - ta[0] < 14.0:               # rule B
-        return "insufficient_data", None
-    m = len(ta)
+    threshold = min(FLOOR_ABS, FLOOR_REL * median(top))
+    active = [(t, math.log10(v)) for t, v in zip(ts, vs)
+              if v >= threshold and v > 0]
+    times = [p[0] for p in active]
+    logs = [p[1] for p in active]
+    return times, logs
 
-    # --- 2. smoothing ----------------------------------------------------
-    ys = rolling_median(ya, 5)
 
-    # --- 3. early baseline ------------------------------------------------
-    early_n = max(6, m // 5)
-    b0 = median(ys[:early_n])
+def gate_rules_ab(times):
+    """Rules A/B: <15 active readings, or active span < 14 days -> too few."""
+    if len(times) < 15:
+        return False
+    return times[-1] - times[0] >= 14.0
 
-    # --- 4. spike: a real peak that returns toward the baseline ----------
-    # Peak and elevated run are measured on RAW active values (smoothing
-    # underestimates a sparse spike); the run must span >= 2 days with >= 3
-    # readings, which a restart transient does not.
-    peak_sm = max(ys)
-    peak_raw = max(ya)
-    lend_all = median(ys[-max(1, m // 4):])
-    pk = ya.index(peak_raw)
-    lo = pk
-    while lo > 0 and ya[lo - 1] > b0 + 0.15:
-        lo -= 1
-    hi = pk
-    while hi < m - 1 and ya[hi + 1] > b0 + 0.15:
-        hi += 1
-    elev_span = ta[hi] - ta[lo]
-    # coverage: half the neighbouring gaps belong to the elevated interval too
+
+# --------------------------------------------------------------------------
+# pipeline stage 2: spike test
+# --------------------------------------------------------------------------
+
+def elevated_span(times, logs, lo, hi, baseline):
+    """Time span of the elevated run around a peak, half-gap padded.
+
+    Peak and elevated run are measured on RAW active values (smoothing
+    underestimates a sparse spike); the run must span >= 2 days with >= 3
+    readings, which a restart transient does not.
+    """
+    span = times[hi] - times[lo]
     if lo > 0:
-        elev_span += 0.5 * (ta[lo] - ta[lo - 1])
-    if hi < m - 1:
-        elev_span += 0.5 * (ta[hi + 1] - ta[hi])
-    elev_n = sum(1 for y in ya[lo:hi + 1] if y > b0 + 0.15)
-    if (peak_raw - b0 >= PEAK_MIN_DEX and peak_sm - b0 >= 0.10
-            and lend_all - b0 < 0.5 * (peak_raw - b0)
-            and peak_raw - lend_all >= 0.15
-            and elev_span >= 2.0 and elev_n >= 3):
-        level = b0 + max(0.05, 0.05 * (peak_raw - b0))
-        onset = walkback_onset(ta, ys, hi, level)
-        return "spike_recovery", onset
+        span += 0.5 * (times[lo] - times[lo - 1])
+    if hi < len(times) - 1:
+        span += 0.5 * (times[hi + 1] - times[hi])
+    count = sum(1 for y in logs[lo:hi + 1] if y > baseline + DEPARTURE_DEX)
+    return span, count
 
-    # --- 5. rule C: clear departure confined to the last 2-5 readings ---
-    j15 = first_sustained(ys, b0 + 0.15)
-    if j15 >= 0:
-        tail_n = m - j15
-        if 2 <= tail_n <= 5:
-            mid = 0.5 * (ta[j15 - 1] + ta[j15]) if j15 > 0 else ta[0]
-            if ta[-1] - mid < 7.0 and ys[-1] >= b0 + 0.15:
-                return "insufficient_data", None
 
-    # --- 6. change point: max mean difference of the smoothed series -----
-    pref = [0.0]
-    for y in ys:
-        pref.append(pref[-1] + y)
+def detect_spike(times, logs, smoothed, baseline):
+    """Spike test: a real peak that returns toward the baseline.
+
+    Returns the onset time if the series is a spike_recovery, else None.
+    """
+    m = len(times)
+    peak_smooth = max(smoothed)
+    peak_raw = max(logs)
+    late_level = median(smoothed[-max(1, m // 4):])
+    peak_idx = logs.index(peak_raw)
+    lo = peak_idx
+    while lo > 0 and logs[lo - 1] > baseline + DEPARTURE_DEX:
+        lo -= 1
+    hi = peak_idx
+    while hi < m - 1 and logs[hi + 1] > baseline + DEPARTURE_DEX:
+        hi += 1
+    span, count = elevated_span(times, logs, lo, hi, baseline)
+    is_spike = (peak_raw - baseline >= PEAK_MIN_DEX
+                and peak_smooth - baseline >= 0.10
+                and late_level - baseline < 0.5 * (peak_raw - baseline)
+                and peak_raw - late_level >= DEPARTURE_DEX
+                and span >= 2.0 and count >= 3)
+    if not is_spike:
+        return None
+    level = onset_level(baseline, peak_raw - baseline)
+    return walkback_onset(times, smoothed, hi, level)
+
+
+# --------------------------------------------------------------------------
+# pipeline stage 3: rule C (late, confined departure)
+# --------------------------------------------------------------------------
+
+def is_late_departure(times, smoothed, baseline):
+    """Rule C: a clear departure confined to the last 2-5 readings,
+    younger than 7 days -> insufficient_data."""
+    m = len(times)
+    j = first_sustained(smoothed, baseline + DEPARTURE_DEX)
+    if j < 0:
+        return False
+    tail_n = m - j
+    if not 2 <= tail_n <= 5:
+        return False
+    midpoint = 0.5 * (times[j - 1] + times[j]) if j > 0 else times[0]
+    return times[-1] - midpoint < 7.0 and smoothed[-1] >= baseline + DEPARTURE_DEX
+
+
+# --------------------------------------------------------------------------
+# pipeline stage 4: change-point scan + post-segment shape
+# --------------------------------------------------------------------------
+
+def find_change_point(times, smoothed):
+    """Index k maximising the mean difference of the smoothed series.
+
+    Candidates need >= 10 days of history before k and >= 14 days after k.
+    Returns -1 when no candidate qualifies.
+    """
+    m = len(times)
+    prefix = [0.0]
+    for y in smoothed:
+        prefix.append(prefix[-1] + y)
     best_k, best_d = -1, 0.0
     for k in range(6, m - 6):
-        if ta[k - 1] - ta[0] < 10.0:
+        if times[k - 1] - times[0] < 10.0:
             continue
-        if ta[-1] - ta[k] < 14.0:
+        if times[-1] - times[k] < 14.0:
             continue
-        d = abs((pref[m] - pref[k]) / (m - k) - pref[k] / k)
+        d = abs((prefix[m] - prefix[k]) / (m - k) - prefix[k] / k)
         if d > best_d:
             best_d, best_k = d, k
-    if best_k < 0:
-        return "no_change", None
-    k = best_k
-    lpre = median(ys[:k])
-    lpost = median(ys[k:])
-    shift = lpost - lpre
-    post = ys[k:]
-    lstart = median(post[:max(1, len(post) // 4)])
-    lend = median(post[-max(1, len(post) // 4):])
+    return best_k
 
-    # --- 7. shape + onset -------------------------------------------------
-    if lend - lstart >= RISE_MIN_DEX and lend - lpre >= STEP_MIN_DEX:
-        level = lpre + max(0.05, 0.05 * (lend - lpre))
-        return "sustained_rise", walkback_onset(ta, ys, k, level)
+
+def shape_after_change(times, smoothed, k, baseline):
+    """Decide sustained_rise / step_stable / no_change from the post segment."""
+    pre_level = median(smoothed[:k])
+    post_level = median(smoothed[k:])
+    shift = post_level - pre_level
+    post = smoothed[k:]
+    start_level = median(post[:max(1, len(post) // 4)])
+    end_level = median(post[-max(1, len(post) // 4):])
+    if (end_level - start_level >= RISE_MIN_DEX
+            and end_level - pre_level >= STEP_MIN_DEX):
+        return "sustained_rise", onset_level(pre_level, end_level - pre_level)
     if shift >= STEP_MIN_DEX:
-        level = lpre + max(0.05, 0.05 * shift)
-        return "step_stable", walkback_onset(ta, ys, k, level)
+        return "step_stable", onset_level(pre_level, shift)
     return "no_change", None
 
+
+# --------------------------------------------------------------------------
+# top-level classifier: runs the pipeline in order
+# --------------------------------------------------------------------------
+
+def classify(ts, vs):
+    if len(ts) < 4:
+        return "insufficient_data", None
+
+    times, logs = drop_floor_readings(ts, vs)
+    if not gate_rules_ab(times):
+        return "insufficient_data", None
+
+    smoothed = rolling_median(logs, 5)
+    m = len(times)
+    early_n = max(6, m // 5)
+    baseline = median(smoothed[:early_n])
+
+    spike_onset = detect_spike(times, logs, smoothed, baseline)
+    if spike_onset is not None:
+        return "spike_recovery", spike_onset
+
+    if is_late_departure(times, smoothed, baseline):
+        return "insufficient_data", None
+
+    k = find_change_point(times, smoothed)
+    if k < 0:
+        return "no_change", None
+
+    label, level = shape_after_change(times, smoothed, k, baseline)
+    if label == "no_change":
+        return "no_change", None
+    return label, walkback_onset(times, smoothed, k, level)
+
+
+# --------------------------------------------------------------------------
+# CLI: one JSON line per .in file, one .out file per input
+# --------------------------------------------------------------------------
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
@@ -187,7 +266,7 @@ def main():
         ts = data["timestamps"]
         vs = data["values"]
         label, onset = classify(ts, vs)
-        if label not in CHANGES:
+        if label not in CHANGE_LABELS:
             onset = None
         else:
             onset = min(max(float(onset), ts[0]), ts[-1])
